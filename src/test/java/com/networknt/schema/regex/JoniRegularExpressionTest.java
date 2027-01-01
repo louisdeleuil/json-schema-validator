@@ -422,6 +422,60 @@ class JoniRegularExpressionTest {
         assertFalse(new JoniRegularExpression("(?s:\\b.(?-s:.))").matches("b\n\na"));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = { "ss", "SS", "ffi", "st", "fi", "\u017fs", "j\u030c", "i\u0307" })
+    void dotAllDotShouldMatchOneCharacterWhenIgnoringCase(String value) {
+        assertFalse(new JoniRegularExpression("^(?!x)(?is:.)$").matches(value));
+        assertFalse(new JoniRegularExpression("^(?is:\\b.)$").matches(value));
+        assertFalse(new JoniRegularExpression("^(?is:$|.)$").matches(value));
+        assertFalse(new JoniRegularExpression("(?ims:^.$)").matches(value));
+        assertTrue(new JoniRegularExpression("^(?!x)(?is:..+)$").matches(value));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "s", "S", "\u00df", "\ufb03", "\n" })
+    void dotAllDotShouldMatchAnyCharacterWhenIgnoringCase(String value) {
+        assertTrue(new JoniRegularExpression("^(?!x)(?is:.)$").matches(value));
+    }
+
+    @Test
+    void dotAfterAssertionAndNothingWithAWidthShouldMatchAtLaterPosition() {
+        assertTrue(new JoniRegularExpression("a{0}\\B.*b").matches("ab"));
+        assertTrue(new JoniRegularExpression("(?:a){0}\\B.*b").matches("ab"));
+        assertTrue(new JoniRegularExpression("()\\B.*b").matches("ab"));
+        assertTrue(new JoniRegularExpression("(?:\\B|\\B).*b").matches("ab"));
+        assertTrue(new JoniRegularExpression("(?:\\B|$){2}.*b").matches("ab"));
+        assertTrue(new JoniRegularExpression("(?=.*b)\\B.*b").matches("ab"));
+        assertTrue(new JoniRegularExpression("a\\B.*b").matches("aab"));
+        assertFalse(new JoniRegularExpression("a\\B.*b").matches("a b"));
+        assertTrue(new JoniRegularExpression("(?:a|\\B).*b").matches("ab"));
+        assertTrue(new JoniRegularExpression("(?=.*\\d)(?=.*z).{3,}").matches("a\nz1b"));
+        assertFalse(new JoniRegularExpression("(?=.*\\d)(?=.*z).{3,}").matches("z\n1\nb"));
+    }
+
+    @Test
+    void dotAfterAssertionInExtendedGroupShouldMatchAtLaterPosition() {
+        // The x flag is not ecmascript, joni accepts it and ignores the space
+        assertTrue(new JoniRegularExpression("(?x: \\b.*b)").matches("a\n b"));
+        assertTrue(new JoniRegularExpression("(?x: \\b).*b").matches("a\n b"));
+        assertTrue(new JoniRegularExpression("(?msx: $.*b)").matches("a\nb"));
+        assertFalse(new JoniRegularExpression("(?x: \\b.*b)").matches("a\n \n"));
+    }
+
+    @Test
+    void assertionShouldOnlyCountForItsOwnAlternative() {
+        assertTrue(new JoniRegularExpression(".*x$|.*b$").matches("ab"));
+        assertTrue(new JoniRegularExpression(".*x$|.*b$").matches("a\nb"));
+        assertFalse(new JoniRegularExpression(".*x$|.*b$").matches("ba"));
+        assertTrue(new JoniRegularExpression("\\b.*x|.*b").matches("a\n b"));
+        assertTrue(new JoniRegularExpression("\\b.*x|.*b").matches("a\n x"));
+        assertTrue(new JoniRegularExpression(".*x|\\b.*b").matches("a\n b"));
+        assertTrue(new JoniRegularExpression("\\b(?:.*x|.*b)").matches("a\n b"));
+        assertTrue(new JoniRegularExpression("\\b(?:.*x|.*b)").matches("a\n x"));
+        assertTrue(new JoniRegularExpression("(?:a|\\B).*b").matches("cab"));
+        assertFalse(new JoniRegularExpression("(?:x|\\B).*b").matches("a b"));
+    }
+
     @Test
     void dollarInMultilineGroupShouldOnlyBeAnAnchor() {
         assertTrue(new JoniRegularExpression("(?m:^[$]$)").matches("a\n$"));

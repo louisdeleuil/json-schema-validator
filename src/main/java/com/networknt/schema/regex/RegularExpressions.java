@@ -54,11 +54,25 @@ public class RegularExpressions {
 
     /**
      * What the dot means in ecmascript where the dotAll flag is on: any character.
+     * Case folding is off around the class. With it on, joni lets the class match
+     * the several characters that one character folds to, such as "ss" for
+     * U+00DF.
      */
-    private static final String DOT_ALL_DOT = "[\\s\\S]";
+    private static final String DOT_ALL_DOT = "(?-i:[\\s\\S])";
 
     private static final int MULTILINE = 1;
     private static final int DOT_ALL = 2;
+    private static final int EXTENDED = 4;
+
+    /** Nothing has come before in the alternative. */
+    private static final int AT_START = 0;
+    /** Only what has no width has come before, and an assertion is part of it. */
+    private static final int AFTER_ASSERTION = 1;
+    /** Something that matches a character has come before. */
+    private static final int AFTER_CHARACTER = 2;
+
+    private static final Pattern QUANTIFIER = Pattern.compile("\\{\\d*(,\\d*)?\\}");
+    private static final Pattern ZERO_TIMES = Pattern.compile("\\{0*(,0+)?\\}");
 
     /**
      * Replaces $ with \z as {@link #replaceDollarAnchors(String)} does, but can
@@ -70,15 +84,27 @@ public class RegularExpressions {
      * by a lookbehind there, as joni does not match it at the end of the input
      * after a line terminator.
      * <p>
-     * A dot that comes after an assertion is replaced by a character class with
-     * the same meaning. For a pattern that starts with {@code .*} joni only
-     * searches for a match at the start of the input and after each line
-     * terminator, or only at the start of the input where the dotAll flag is on.
-     * It also does this when an assertion comes first, which is not correct:
-     * {@code \B.*b} matches {@code "ab"} from the second character only. Joni
-     * searches every position when the dot is a character class. The assertions are
-     * \b, \B, the lookarounds, the $ and the ^ where the multiline flag is on. The
-     * other ^ only matches at the start of the input, where joni always searches.
+     * A dot is replaced by a character class with the same meaning where an
+     * assertion comes before it and nothing that matches a character does. For a
+     * pattern that starts with {@code .*} joni only searches for a match at the
+     * start of the input and after each line terminator, or only at the start of
+     * the input where the dotAll flag is on. It also does this when only
+     * assertions come before the {@code .*}, which is not correct: {@code \B.*b}
+     * matches {@code "ab"} from the second character only. Joni searches every
+     * position when the dot is a character class. The assertions are \b, \B, the
+     * lookarounds, the $ and the ^ where the multiline flag is on. The other ^
+     * only matches at the start of the input, where joni always searches.
+     * <p>
+     * No other dot is replaced, as joni can only take a dot for the start of the
+     * pattern if nothing with a width comes before it, and never one in a
+     * lookaround. Each alternative is considered on its own, as in
+     * {@code .*x$|.*b$} where no dot is replaced, so that joni keeps the faster
+     * search where it is correct.
+     * <p>
+     * Joni also accepts the x flag, which ecmascript does not have, and leaves out
+     * the spaces and the comments of a group that sets it. What has a width in
+     * such a group is not followed: every dot in it is replaced, and the group
+     * counts as an assertion for what comes after it.
      * <p>
      * A flag applies to the groups nested in the group, until one of them turns it
      * off as in {@code (?-m:^a$)}. Only groups that set flags for their own
@@ -102,8 +128,8 @@ public class RegularExpressions {
         boolean inCharacterClass = false;
         boolean inLiteralSection = false; // This isn't supported by ECMA but by Java
         int flags = 0;
-        Deque<Integer> enclosingGroups = new ArrayDeque<>(); // The flags outside each open group
-        boolean afterAssertion = false;
+        Deque<Group> enclosingGroups = new ArrayDeque<>();
+        int position = AT_START; // What has come before in the alternative, only followed for the groups
         for (int i = 0; i < regex.length(); i++) {
             char ch = regex.charAt(i);
             // Literal Section (not supported by ECMA)
@@ -122,14 +148,23 @@ public class RegularExpressions {
             if (ch == '\\') {
                 result.append(ch);
                 if (i + 1 < regex.length()) {
-                    char escapedChar = regex.charAt(i + 1); 
+                    char escapedChar = regex.charAt(i + 1);
                     result.append(escapedChar);
+                    i++;
                     if (escapedChar == 'Q') {
                         inLiteralSection = true;
-                    } else if ((escapedChar == 'b' || escapedChar == 'B') && flagGroups && !inCharacterClass) {
-                        afterAssertion = true;
+                    } else if (flagGroups && !inCharacterClass) {
+                        if (escapedChar == 'b' || escapedChar == 'B') {
+                            position = Math.max(position, AFTER_ASSERTION);
+                        } else if (escapedChar == 'k' && regex.startsWith("<", i + 1) && regex.indexOf('>', i) != -1) {
+                            // What a named group matched, which can be empty
+                            int end = regex.indexOf('>', i);
+                            result.append(regex, i + 1, end + 1);
+                            i = end;
+                        } else {
+                            position = afterCharacter(regex, i + 1, position);
+                        }
                     }
-                    i++;
                 }
                 continue;
             }
@@ -141,41 +176,136 @@ public class RegularExpressions {
             } else if (ch == ']') {
                 inCharacterClass = false;
                 result.append(ch);
+                if (flagGroups) {
+                    position = afterCharacter(regex, i + 1, position);
+                }
+                continue;
+            } else if (inCharacterClass) {
+                result.append(ch);
                 continue;
             }
 
             // Group
-            if (flagGroups && !inCharacterClass) {
+            if (flagGroups) {
                 if (ch == '(') {
-                    enclosingGroups.push(flags);
+                    boolean lookaround = isLookaround(regex, i);
+                    enclosingGroups.push(new Group(flags, position, lookaround));
                     flags = groupFlags(regex, i, flags);
-                    afterAssertion = afterAssertion || isLookaround(regex, i);
-                } else if (ch == ')' && !enclosingGroups.isEmpty()) {
-                    flags = enclosingGroups.pop();
+                    position = lookaround ? AFTER_CHARACTER : position;
+                    int end = groupOpeningEnd(regex, i);
+                    result.append(regex, i, end + 1);
+                    i = end;
+                    continue;
+                } else if (ch == '|') {
+                    // Each alternative starts with what came before the group
+                    Group group = enclosingGroups.peek();
+                    if (group != null) {
+                        group.alternatives = Math.max(group.alternatives, position);
+                        position = group.lookaround ? AFTER_CHARACTER : group.before;
+                    } else {
+                        position = AT_START;
+                    }
+                    result.append(ch);
+                    continue;
+                } else if (ch == ')') {
+                    if (!enclosingGroups.isEmpty()) {
+                        Group group = enclosingGroups.pop();
+                        boolean extended = (flags & EXTENDED) != 0;
+                        flags = group.flags;
+                        if (group.lookaround || extended) {
+                            position = Math.max(group.before, AFTER_ASSERTION);
+                        } else if (isZeroTimes(regex, i + 1)) {
+                            position = group.before; // The group matches nothing
+                        } else {
+                            position = Math.max(group.alternatives, position);
+                        }
+                    }
+                    result.append(ch);
+                    continue;
                 }
             }
             boolean multiline = (flags & MULTILINE) != 0;
 
             if (ch == '$') {
-                if (inCharacterClass) {
-                    result.append(ch);
-                } else if (multiline) {
-                    result.append(ch);
-                    afterAssertion = true;
-                } else {
-                    result.append("\\z");
-                    afterAssertion = flagGroups;
+                result.append(multiline ? "$" : "\\z");
+                if (flagGroups) {
+                    position = Math.max(position, AFTER_ASSERTION);
                 }
-            } else if (ch == '^' && multiline && !inCharacterClass) {
+            } else if (ch == '^' && multiline) {
                 result.append(MULTILINE_START);
-                afterAssertion = true;
-            } else if (ch == '.' && afterAssertion && !inCharacterClass) {
-                result.append((flags & DOT_ALL) != 0 ? DOT_ALL_DOT : DOT);
+                position = Math.max(position, AFTER_ASSERTION);
+            } else if (ch == '.' && flagGroups) {
+                if (position == AFTER_ASSERTION || (flags & EXTENDED) != 0) {
+                    result.append((flags & DOT_ALL) != 0 ? DOT_ALL_DOT : DOT);
+                } else {
+                    result.append(ch);
+                }
+                position = afterCharacter(regex, i + 1, position);
+            } else if (ch == '{' && flagGroups && QUANTIFIER.matcher(regex).region(i, regex.length()).lookingAt()) {
+                int end = regex.indexOf('}', i);
+                result.append(regex, i, end + 1);
+                i = end;
             } else {
                 result.append(ch);
+                if (flagGroups && ch != '^' && ch != '*' && ch != '+' && ch != '?') {
+                    position = afterCharacter(regex, i + 1, position);
+                }
             }
         }
         return result.toString();
+    }
+
+    /**
+     * Determines what has come before once something that matches a character has
+     * been read, which is nothing new if that is repeated zero times.
+     *
+     * @param regex    the regex
+     * @param next     the index after what matches a character
+     * @param position what came before it
+     * @return what has come before
+     */
+    private static int afterCharacter(String regex, int next, int position) {
+        return isZeroTimes(regex, next) ? position : AFTER_CHARACTER;
+    }
+
+    private static boolean isZeroTimes(String regex, int index) {
+        return ZERO_TIMES.matcher(regex).region(index, regex.length()).lookingAt();
+    }
+
+    /**
+     * Finds the end of what opens a group, for instance {@code (?:}, {@code (?<=},
+     * {@code (?<name>} or {@code (?s-m:}. Joni also accepts {@code (?'name'} for
+     * a named group.
+     *
+     * @param regex the regex
+     * @param start the index of the opening parenthesis
+     * @return the index of the last character of what opens the group
+     */
+    private static int groupOpeningEnd(String regex, int start) {
+        if (!regex.startsWith("?", start + 1)) {
+            return start;
+        }
+        int i = start + 2;
+        if (regex.startsWith("'", i)) {
+            int end = regex.indexOf('\'', i + 1);
+            return end == -1 ? i : end;
+        }
+        while (i < regex.length() && (regex.charAt(i) == '-' || isLetter(regex.charAt(i)))) {
+            i++;
+        }
+        if (i >= regex.length()) {
+            return regex.length() - 1;
+        }
+        if (regex.charAt(i) == '<' && i == start + 2 && !regex.startsWith("=", i + 1)
+                && !regex.startsWith("!", i + 1)) {
+            int end = regex.indexOf('>', i);
+            return end == -1 ? i : end;
+        }
+        return regex.charAt(i) == '<' ? i + 1 : i;
+    }
+
+    private static boolean isLetter(char ch) {
+        return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
     }
 
     /**
@@ -201,14 +331,33 @@ public class RegularExpressions {
                 return result;
             } else if (ch == '-') {
                 on = false;
-            } else if (ch == 'm' || ch == 's') {
-                int flag = ch == 'm' ? MULTILINE : DOT_ALL;
+            } else if (ch == 'm' || ch == 's' || ch == 'x') {
+                int flag = ch == 'm' ? MULTILINE : ch == 's' ? DOT_ALL : EXTENDED;
                 result = on ? result | flag : result & ~flag;
             } else if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z'))) {
                 break; // Not flags, for instance a lookahead or a named group
             }
         }
         return flags;
+    }
+
+    /**
+     * What the rewrite keeps for a group that is open.
+     */
+    private static final class Group {
+        /** The flags outside the group. */
+        final int flags;
+        /** What came before the group, which is where each alternative starts. */
+        final int before;
+        final boolean lookaround;
+        /** The furthest that an alternative that has ended has come. */
+        int alternatives = AT_START;
+
+        Group(int flags, int before, boolean lookaround) {
+            this.flags = flags;
+            this.before = before;
+            this.lookaround = lookaround;
+        }
     }
 
     private static boolean isLookaround(String regex, int start) {

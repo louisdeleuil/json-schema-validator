@@ -111,6 +111,23 @@ class JoniRegularExpressionSchemaTest {
     }
 
     @ParameterizedTest
+    @CsvSource({ "ss, false", "SS, false", "ffi, false", "st, false", "fi, false", "\\u017fs, false", "j\\u030c, false",
+            "i\\u0307, false", "s, true", "\\u00df, true", "\\n, true" })
+    void dotAllDotShouldMatchOneCharacterWhenIgnoringCase(String value, boolean valid) {
+        Schema schema = REGISTRY.getSchema("{\"pattern\":\"^(?!x)(?is:.)$\"}");
+        assertEquals(valid, schema.validate("\"" + value + "\"", InputFormat.JSON).isEmpty());
+    }
+
+    @ParameterizedTest
+    @CsvSource({ ".*x$|.*b$, ab, true", ".*x$|.*b$, a\\nb, true", ".*x$|.*b$, ba, false",
+            "\\\\b(?:.*x|.*b), a\\r b, true", "\\\\b(?:.*x|.*b), a\\r x, true", "\\\\b(?:.*x|.*b), a\\r c, false",
+            "\\\\b.*x|.*b, a\\r b, true", ".*x|\\\\b.*b, a\\r b, true" })
+    void assertionShouldOnlyCountForItsOwnAlternative(String regex, String value, boolean valid) {
+        Schema schema = REGISTRY.getSchema("{\"pattern\":\"" + regex + "\"}");
+        assertEquals(valid, schema.validate("\"" + value + "\"", InputFormat.JSON).isEmpty());
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = { "\\n", "\\r", "\\u2028", "\\u2029" })
     void dotShouldMatchLineTerminatorInDotAllGroup(String value) {
         String instance = "\"" + value + "\"";
